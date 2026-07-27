@@ -1,3 +1,6 @@
+// background.js - Proxy configuration via chrome.proxy.settings API
+// Supports domain-based proxy rules (forward/reverse mode) via PAC script
+
 // Handle proxy authentication (MV3 requires Promise, not callback)
 chrome.webRequest.onAuthRequired.addListener(
   (details) => {
@@ -36,17 +39,74 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
+function getProxyType(scheme) {
+  switch (scheme) {
+    case 'https': return 'HTTPS';
+    case 'socks4': return 'SOCKS4';
+    case 'socks5': return 'SOCKS5';
+    default: return 'PROXY';
+  }
+}
+
 function buildProxyConfig(cfg) {
+  const proxyType = getProxyType(cfg.scheme || 'http');
+  const proxyAddr = `${proxyType} ${cfg.host}:${cfg.port}`;
+
+  // If mode is 'all' or no domains specified, use simple PAC script
+  if (cfg.proxyMode === 'all' || !cfg.domainList) {
+    return {
+      mode: 'pac_script',
+      data: `function FindProxyForURL(url, host) {
+  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
+  return "${proxyAddr}";
+}`
+    };
+  }
+
+  // Parse domain list - strip protocol, *. prefix, leading dot
+  const domains = cfg.domainList.split('\n')
+    .map(d => d.trim())
+    .filter(d => d.length > 0)
+    .map(d => d.replace(/^https?:\/\//, ''))
+    .map(d => d.replace(/^\*\./, ''))
+    .map(d => d.replace(/^\./, ''))
+    .filter(d => d.length > 0);
+
+  if (domains.length === 0) {
+    return {
+      mode: 'pac_script',
+      data: `function FindProxyForURL(url, host) {
+  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
+  return "${proxyAddr}";
+}`
+    };
+  }
+
+  // Build domain matching conditions
+  const domainChecks = domains.map(d => {
+    return `(dnsDomainIs(host, ".${d}") || shExpMatch(host, "*.${d}"))`;
+  }).join(' || ');
+
+  let pacScript;
+  if (cfg.proxyMode === 'forward') {
+    // Forward: Only declared domains use proxy
+    pacScript = `function FindProxyForURL(url, host) {
+  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
+  if (${domainChecks}) return "${proxyAddr}";
+  return "DIRECT";
+}`;
+  } else if (cfg.proxyMode === 'reverse') {
+    // Reverse: All except declared domains use proxy
+    pacScript = `function FindProxyForURL(url, host) {
+  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
+  if (${domainChecks}) return "DIRECT";
+  return "${proxyAddr}";
+}`;
+  }
+
   return {
-    mode: 'fixed_servers',
-    rules: {
-      singleProxy: {
-        scheme: cfg.scheme || 'http',
-        host: cfg.host,
-        port: cfg.port
-      },
-      bypassList: ['localhost', '127.0.0.1']
-    }
+    mode: 'pac_script',
+    data: pacScript
   };
 }
 

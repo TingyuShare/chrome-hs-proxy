@@ -142,6 +142,16 @@
     </div>
   </div>
 
+  <div class="form-group">
+    <label>Domain Rules</label>
+    <select id="proxyMode" style="margin-bottom: 8px;">
+      <option value="all">All domains use proxy (default)</option>
+      <option value="forward">Forward: Only declared domains use proxy</option>
+      <option value="reverse">Reverse: All except declared domains use proxy</option>
+    </select>
+    <textarea id="domainList" rows="4" placeholder="One domain per line, e.g.:&#10;example.com&#10;google.com&#10;*.github.com" style="width: 100%; padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; font-size: 13px; outline: none; resize: vertical; font-family: monospace;"></textarea>
+  </div>
+
   <div class="btn-group">
     <button id="btnConnect">Connect</button>
     <button id="btnDisconnect">Disconnect</button>
@@ -151,7 +161,7 @@
     <button id="btnTest" style="width: 100%;">Test Connection</button>
   </div>
   <div id="testResult"></div>
-  <div class="footer">All requests will be proxied through the configured server.</div>
+  <div class="footer">Configure proxy settings and domain rules above.</div>
 
   <script src="popup.js"></script>
 </body>

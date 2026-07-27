@@ -9,6 +9,8 @@ document.addEventListener('DOMContentLoaded', () => {
       $('port').value = data.proxyConfig.port || '';
       $('username').value = data.proxyConfig.username || '';
       $('password').value = data.proxyConfig.password || '';
+      $('proxyMode').value = data.proxyConfig.proxyMode || 'all';
+      $('domainList').value = data.proxyConfig.domainList || '';
     }
     updateStatus(data.connected === true);
   });
@@ -31,7 +33,9 @@ function getConfig() {
     host: $('host').value.trim(),
     port: parseInt($('port').value, 10),
     username: $('username').value.trim(),
-    password: $('password').value
+    password: $('password').value,
+    proxyMode: $('proxyMode').value,
+    domainList: $('domainList').value.trim()
   };
 }
 
