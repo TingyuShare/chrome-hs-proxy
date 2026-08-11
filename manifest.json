@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Proxy Manager",
-  "version": "1.0.1",
-  "description": "Configure HTTP/HTTPS proxy with authentication for all requests",
+  "version": "2.0.0",
+  "description": "Configure HTTP/HTTPS proxy with domain-based rules",
   "permissions": [
     "proxy",
     "storage",

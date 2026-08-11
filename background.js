@@ -1,18 +1,14 @@
-// background.js - Proxy configuration via chrome.proxy.settings API
-// Supports domain-based proxy rules (forward/reverse mode) via PAC script
+// background.js - Proxy Manager v2
+// Proxy URL: http://user:pass@host:port or http://host:port
+// Domain list: semicolon-separated, supports regex patterns
 
-// Handle proxy authentication (MV3 requires Promise, not callback)
+// ─── Auth ───────────────────────────────────────────────────────────────────
 chrome.webRequest.onAuthRequired.addListener(
   (details) => {
     return new Promise((resolve) => {
-      chrome.storage.local.get(['proxyConfig', 'connected'], (data) => {
-        if (data.connected && data.proxyConfig && data.proxyConfig.username) {
-          resolve({
-            authCredentials: {
-              username: data.proxyConfig.username,
-              password: data.proxyConfig.password || ''
-            }
-          });
+      chrome.storage.local.get(['proxyConfig'], (data) => {
+        if (data.proxyConfig?.credentials) {
+          resolve({ authCredentials: data.proxyConfig.credentials });
         } else {
           resolve({});
         }
@@ -23,21 +19,62 @@ chrome.webRequest.onAuthRequired.addListener(
   ['asyncBlocking']
 );
 
-// Message handler from popup
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.action === 'connect') {
-    enableProxy(msg.config, sendResponse);
-    return true;
-  }
-  if (msg.action === 'disconnect') {
-    disableProxy(sendResponse);
-    return true;
-  }
-  if (msg.action === 'test') {
-    testProxy(sendResponse);
-    return true;
-  }
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.action === 'apply') return applyProxy(msg);
+  if (msg.action === 'setIcon') setIcon(msg.connected);
 });
+
+// ─── Icon ────────────────────────────────────────────────────────────────────
+function setIcon(connected) {
+  const color = connected ? [76, 175, 80] : [234, 67, 53];
+  const sizes = [16, 32, 48, 128];
+  const imageData = {};
+  for (const size of sizes) {
+    const canvas = new OffscreenCanvas(size, size);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = `rgb(${color.join(',')})`;
+    ctx.beginPath();
+    ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${Math.round(size * 0.55)}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('P', size / 2, size / 2 + size * 0.03);
+    imageData[size] = ctx.getImageData(0, 0, size, size);
+  }
+  chrome.action.setIcon({ imageData });
+}
+
+// ─── Proxy URL parsing ───────────────────────────────────────────────────────
+// http://user:pass@host:port  →  PROXY host:port  (+ credentials for auth)
+// https://host:port           →  HTTPS host:port
+// socks5://host:port          →  SOCKS5 host:port
+
+function parseProxyUrl(url) {
+  // Remove trailing slash if present
+  url = url.replace(/\/+$/, '');
+  try {
+    const u = new URL(url);
+    const host = u.hostname;
+    const port = u.port;
+    const scheme = u.protocol.replace(':', '').toLowerCase();
+
+    if (!host || !port) return null;
+
+    const proxyType = getProxyType(scheme);
+    const proxyAddr = `${proxyType} ${host}:${port}`;
+
+    let credentials = null;
+    if (u.username || u.password) {
+      credentials = { username: u.username, password: u.password };
+    }
+
+    return { proxyAddr, scheme, credentials };
+  } catch {
+    return null;
+  }
+}
 
 function getProxyType(scheme) {
   switch (scheme) {
@@ -48,176 +85,215 @@ function getProxyType(scheme) {
   }
 }
 
-function buildProxyConfig(cfg) {
-  const proxyType = getProxyType(cfg.scheme || 'http');
-  const proxyAddr = `${proxyType} ${cfg.host}:${cfg.port}`;
+// ─── Domain pattern → PAC condition ─────────────────────────────────────────
+// Supports:
+//   youtube.com          → exact domain match
+//   *.com                → wildcard (matches all .com subdomains)
+//   ^.*\.google\.com$    → regex pattern
+//   *.cn                 → wildcard
+function patternToPacCondition(pattern) {
+  const p = pattern.trim();
+  if (!p) return null;
 
-  // If mode is 'all' or no domains specified, use simple PAC script
-  if (cfg.proxyMode === 'all' || !cfg.domainList) {
-    return {
-      mode: 'pac_script',
-      data: `function FindProxyForURL(url, host) {
-  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
-  return "${proxyAddr}";
-}`
-    };
+  // Regex pattern (starts with ^ or contains regex metacharacters)
+  if (p.startsWith('^') || /[.*+?^${}()|[\]\\]/.test(p)) {
+    // Escape for PAC script string
+    const escaped = p.replace(/"/g, '\\"');
+    return `shExpMatch(host, "${escaped}")`;
   }
 
-  // Parse domain list - strip protocol, *. prefix, leading dot
-  const domains = cfg.domainList.split('\n')
-    .map(d => d.trim())
-    .filter(d => d.length > 0)
-    .map(d => d.replace(/^https?:\/\//, ''))
-    .map(d => d.replace(/^\*\./, ''))
-    .map(d => d.replace(/^\./, ''))
-    .filter(d => d.length > 0);
-
-  if (domains.length === 0) {
-    return {
-      mode: 'pac_script',
-      data: `function FindProxyForURL(url, host) {
-  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
-  return "${proxyAddr}";
-}`
-    };
+  // Wildcard pattern
+  if (p.startsWith('*.') || p.startsWith('*')) {
+    const domain = p.replace(/^\*\.?/, '');
+    return `(dnsDomainIs(host, ".${domain}") || shExpMatch(host, "*.${domain}"))`;
   }
 
-  // Build domain matching conditions
-  const domainChecks = domains.map(d => {
-    return `(dnsDomainIs(host, ".${d}") || shExpMatch(host, "*.${d}"))`;
-  }).join(' || ');
+  // Plain domain
+  return `(host === "${p}" || dnsDomainIs(host, ".${p}") || shExpMatch(host, "*.${p}"))`;
+}
 
-  let pacScript;
-  if (cfg.proxyMode === 'forward') {
-    // Forward: Only declared domains use proxy
-    pacScript = `function FindProxyForURL(url, host) {
-  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
-  if (${domainChecks}) return "${proxyAddr}";
+function buildProxyConfig(proxyAddr, domainPatterns) {
+  // Build conditions for domains that should use proxy
+  const conditions = domainPatterns
+    .map(patternToPacCondition)
+    .filter(Boolean);
+
+  const conditionStr = conditions.join(' || ');
+
+  if (conditions.length === 0) {
+    // No domain rules — use DIRECT (no proxy)
+    return {
+      mode: 'pac_script',
+      pacScript: {
+        data: `function FindProxyForURL(url, host) {
   return "DIRECT";
-}`;
-  } else if (cfg.proxyMode === 'reverse') {
-    // Reverse: All except declared domains use proxy
-    pacScript = `function FindProxyForURL(url, host) {
-  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
-  if (${domainChecks}) return "DIRECT";
-  return "${proxyAddr}";
-}`;
+}`
+      }
+    };
   }
 
+  // Forward mode: only matching domains use proxy
   return {
     mode: 'pac_script',
-    data: pacScript
+    pacScript: {
+      data: `function FindProxyForURL(url, host) {
+  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";
+  if (${conditionStr}) return "${proxyAddr}";
+  return "DIRECT";
+}`
+    }
   };
 }
 
-function setIcon(connected) {
-  const color = connected ? [76, 175, 80, 255] : [234, 67, 53, 255]; // green / red
-  const sizes = [16, 32, 48, 128];
-  const imageData = {};
-
-  for (const size of sizes) {
-    const canvas = new OffscreenCanvas(size, size);
-    const ctx = canvas.getContext('2d');
-
-    // Background circle
-    ctx.fillStyle = `rgba(${color.join(',')})`;
-    ctx.beginPath();
-    ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Letter P
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `bold ${Math.round(size * 0.55)}px Arial`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('P', size / 2, size / 2 + size * 0.03);
-
-    imageData[size] = ctx.getImageData(0, 0, size, size);
-  }
-
-  chrome.action.setIcon({ imageData });
-}
-
-function enableProxy(cfg, sendResponse) {
-  const proxyConfig = buildProxyConfig(cfg);
-
-  chrome.proxy.settings.set(
-    { value: proxyConfig, scope: 'regular' },
-    () => {
-      setIcon(true);
-      chrome.storage.local.set({ proxyConfig: cfg, connected: true }, () => {
-        console.log('Proxy connected:', cfg.host + ':' + cfg.port);
-        sendResponse({ success: true });
-      });
-    }
+// ─── Chrome proxy API ───────────────────────────────────────────────────────
+function setProxy(pacConfig) {
+  return new Promise((resolve, reject) =>
+    chrome.proxy.settings.set({ value: pacConfig, scope: 'regular' }, () => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve();
+    })
   );
 }
 
-function disableProxy(sendResponse) {
-  chrome.proxy.settings.clear({ scope: 'regular' }, () => {
-    setIcon(false);
-    chrome.storage.local.set({ connected: false }, () => {
-      console.log('Proxy disconnected');
-      sendResponse({ success: true });
-    });
-  });
+function clearProxy() {
+  return new Promise((resolve, reject) =>
+    chrome.proxy.settings.clear({ scope: 'regular' }, () => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve();
+    })
+  );
 }
 
-function testProxy(sendResponse) {
-  chrome.storage.local.get(['connected'], (data) => {
-    if (!data.connected) {
-      sendResponse({ success: false, error: 'Proxy not connected. Please connect first.' });
-      return;
+// ─── Test connection ────────────────────────────────────────────────────────
+async function testProxy() {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch('https://api.ipify.org?format=json', { signal: controller.signal });
+    clearTimeout(timeoutId);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const json = await resp.json();
+    return { success: true, ip: json.ip };
+  } catch (err) {
+    clearTimeout(timeoutId);
+    const msg = err?.name === 'AbortError'
+      ? 'Request timed out (10s)'
+      : (err?.message || 'Network error');
+    return { success: false, error: msg };
+  }
+}
+
+// ─── Apply proxy ────────────────────────────────────────────────────────────
+async function applyProxy(msg) {
+  const proxyUrl = msg.proxyUrl || '';
+  const domainList = msg.domainList || '';
+
+  const prev = await new Promise((resolve) =>
+    chrome.storage.local.get(['proxyConfig', 'connected'], resolve)
+  );
+  const prevCfg = prev.proxyConfig;
+  const prevConnected = !!prev.connected;
+
+  // Parse proxy URL
+  const parsed = parseProxyUrl(proxyUrl);
+  if (!parsed) {
+    // Empty URL → disconnect
+    await clearProxy();
+    await chrome.storage.local.set({ connected: false });
+    setIcon(false);
+    return { success: true, disconnected: true };
+  }
+
+  // Get domain patterns from message (user input)
+  const domainPatterns = domainList.split('\n')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  // No domains specified → disconnect
+  if (domainPatterns.length === 0) {
+    await clearProxy();
+    await chrome.storage.local.set({
+      connected: false,
+      proxyConfig: { ...(prevCfg || {}), domainList: '' }
+    });
+    setIcon(false);
+    return { success: true, disconnected: true, noDomains: true };
+  }
+
+  const pacConfig = buildProxyConfig(parsed.proxyAddr, domainPatterns);
+
+  try {
+    await setProxy(pacConfig);
+
+    // Skip external test if proxy has credentials (would trigger auth popup)
+    let testResult = { success: true, ip: 'N/A (auth proxy)' };
+    if (!parsed.credentials) {
+      testResult = await testProxy();
+      if (!testResult.success) throw new Error(testResult.error);
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-    // Test proxied connection — ipify returns the IP seen by the server
-    // If proxy works, this IP should be the proxy's IP, not ours
-    fetch('https://api.ipify.org?format=json', { signal: controller.signal })
-      .then(resp => {
-        clearTimeout(timeoutId);
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        return resp.json();
-      })
-      .then(json => {
-        sendResponse({
-          success: true,
-          ip: json.ip,
-          message: 'Proxy is working. Your traffic is routed through ' + json.ip
-        });
-      })
-      .catch(err => {
-        clearTimeout(timeoutId);
-        const msg = err.name === 'AbortError'
-          ? 'Request timed out (10s)'
-          : err.message || 'Network error';
-        sendResponse({ success: false, error: msg });
-      });
-  });
+    const config = {
+      proxyUrl: proxyUrl,
+      domainList: domainPatterns.join('\n'),
+      credentials: parsed.credentials
+    };
+    await chrome.storage.local.set({ proxyConfig: config, connected: true });
+    setIcon(true);
+    return { success: true, ip: testResult.ip };
+  } catch (err) {
+    // Revert to previous config on failure
+    try {
+      if (prevConnected && prevCfg?.proxyUrl) {
+        const prevParsed = parseProxyUrl(prevCfg.proxyUrl);
+        if (prevParsed) {
+          const prevPatterns = (prevCfg.domainList || '').split('\n')
+            .map(s => s.trim()).filter(Boolean);
+          await setProxy(buildProxyConfig(prevParsed.proxyAddr, prevPatterns));
+          await chrome.storage.local.set({ proxyConfig: prevCfg, connected: true });
+          setIcon(true);
+          return {
+            success: false,
+            error: (err.message || 'Failed') + ' Reverted to previous config.'
+          };
+        }
+      }
+      await clearProxy();
+      await chrome.storage.local.set({ connected: false });
+      setIcon(false);
+      return { success: false, error: err.message || 'Failed' };
+    } catch (_) {
+      return { success: false, error: err.message || 'Failed' };
+    }
+  }
 }
 
-// Restore proxy on browser restart if it was connected
+// ─── Restore on startup / install ───────────────────────────────────────────
 chrome.runtime.onStartup.addListener(() => {
   chrome.storage.local.get(['proxyConfig', 'connected'], (data) => {
-    if (data.connected && data.proxyConfig) {
-      enableProxy(data.proxyConfig, () => {});
+    if (data.connected && data.proxyConfig?.proxyUrl) {
+      setProxy(buildProxyConfig(
+        parseProxyUrl(data.proxyConfig.proxyUrl).proxyAddr,
+        (data.proxyConfig.domainList || '').split('\n').map(s => s.trim()).filter(Boolean)
+      )).catch(() => {});
+      setIcon(true);
     } else {
       setIcon(false);
     }
   });
 });
 
-// Also restore on extension install/update (skip fresh install)
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') {
     setIcon(false);
     return;
   }
   chrome.storage.local.get(['proxyConfig', 'connected'], (data) => {
-    if (data.connected && data.proxyConfig) {
-      enableProxy(data.proxyConfig, () => {});
+    if (data.connected && data.proxyConfig?.proxyUrl) {
+      setProxy(buildProxyConfig(
+        parseProxyUrl(data.proxyConfig.proxyUrl).proxyAddr,
+        (data.proxyConfig.domainList || '').split('\n').map(s => s.trim()).filter(Boolean)
+      )).catch(() => {});
+      setIcon(true);
     } else {
       setIcon(false);
     }
